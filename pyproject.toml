@@ -24,4 +24,7 @@ full = [
 ]
 
 [project.scripts]
-glosstrace-ocr = "cli:main"
+glosstrace-ocr = "glosstrace_ocr.cli:main"
+
+[tool.setuptools]
+packages = ["glosstrace_ocr"]

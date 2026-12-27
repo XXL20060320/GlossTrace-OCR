@@ -8,10 +8,15 @@ from unittest import TestCase, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import cli
+import cli as root_cli
+import glosstrace_ocr.cli as cli
 
 
 class TestPDFPages(TestCase):
+    def test_root_cli_forwards_package_symbols(self):
+        for name in ("main", "_parse_page_range", "_iter_pdf_pages", "_NoPagesSelected", "IMG_EXTS"):
+            self.assertIs(getattr(root_cli, name), getattr(cli, name))
+
     def test_empty_selection_leaves_output_untouched(self):
         pdfium = mock.MagicMock()
         pdfium.PdfDocument.return_value.__len__.return_value = 47
@@ -19,7 +24,7 @@ class TestPDFPages(TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.dict(sys.modules, {"pypdfium2": pdfium}),
-            mock.patch.object(cli, "GlossTraceOCR") as engine,
+            mock.patch("glosstrace_ocr.cli.GlossTraceOCR") as engine,
         ):
             pdf = Path(tmp) / "book.pdf"
             pdf.touch()

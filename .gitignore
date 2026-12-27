@@ -10,3 +10,5 @@ models/
 *.pdf
 .DS_Store
 Thumbs.db
+build/
+*.egg-info/
