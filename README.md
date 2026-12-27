@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![ModelScope](https://img.shields.io/badge/ModelScope-%E9%AD%94%E6%90%AD%E5%9B%BD%E5%86%85%E6%BB%A1%E9%80%9F-624AFF.svg)](https://modelscope.cn/models/snowfallingQWQ/GlossTrace-V4.1-Champion-0.9B)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-C15B43.svg)](https://github.com/qikasnowman/GlossTrace-OCR/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-C15B43.svg)](https://github.com/qikasnowman/GlossTrace-OCR/releases/tag/v1.1.0)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-green.svg)]()
 
 **注溯（GlossTrace-OCR）** 是一款面向古籍整理、文献校勘与数字人文研究的**轻量化、纯单模型端侧古籍竖排 OCR 引擎**（参数量 `0.96B`，BF16 独立权重 `1.69 GiB`）：
@@ -118,6 +118,28 @@ python cli.py page.jpg --model ./models/GlossTrace-V4.1-Champion-0.9B
 pip install -r requirements-vllm.txt
 python examples/vllm_batch.py ./book_scans/ --model ./models/GlossTrace-V4.1-Champion-0.9B --out batch.jsonl
 ```
+
+---
+
+## 可选外挂：无损古籍竖排行坐标定位（`--layout`）
+
+默认 `cli.py` 与 `GlossTraceOCR` 保持纯整页 OCR（**不需要安装定位依赖、不下载定位权重、不改变任何默认输出**）。  
+如果你需要导出每行的物理像素坐标（`bbox` / `bbox_norm`）用于校对高亮、版面归档或对照阅读，可按需启用轻量外挂定位器：
+
+- **只读零损旁路**：绝不裁图喂给 OCR，开启前后整页识别文本 **100% 一字不差**（实测显存仅多占 `~24 MB`）。
+- **零编译轻量部署**：基于专精古籍竖排/夹注/木刻/佛经的 `YOLO11s`（18.3 MB），**无需飞桨或 OpenMMLab/mmcv**；支持 GPU（`49–130 ms/页`）、纯 CPU（`~0.5 s/页`）及零 PyTorch 的 ONNX Runtime。
+- **人工标注盲测表现**：35 页零泄露复杂盲测（密排夹注/佛经/7 类退化）`F1@0.5 = 99.42%`；`MTHv2` 官方人工标注 5 项指标反超 `TongGuOCR 5/5`（`F1@0.5: 97.91% vs 97.50%`，`mIoU: 91.97% vs 91.04%`）。
+
+```bash
+# 1. 按需安装轻量定位依赖（完全不影响默认 requirements.txt）
+pip install -r requirements-layout.txt
+
+# 2. 加上 --layout 即可在 JSON 中附加只读行坐标（首次自动从 Release v1.1.0 下载权重）
+python cli.py page.jpg --layout --format json --out page.json
+```
+
+- **零 PyTorch 跨语言 / ONNX 调用**：Release `v1.1.0` 同步提供独立 `.onnx` 权重（`layout_yolo11s_v9_main.onnx` / `layout_yolo11s_v7_single.onnx`），纯 `onnxruntime` 调用示例见 [examples/onnx_layout_demo.py](examples/onnx_layout_demo.py)。
+- **Release `v1.1.0` 定位权重附件**：https://github.com/qikasnowman/GlossTrace-OCR/releases/tag/v1.1.0
 
 ---
 

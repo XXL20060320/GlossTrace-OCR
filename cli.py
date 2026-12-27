@@ -94,6 +94,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--simplified", action="store_true", help="输出 OpenCC 简体阅览文本")
     parser.add_argument("--format", dest="fmt", default="txt", choices=["txt", "json"], help="输出格式（txt 或 json）")
     parser.add_argument("--no-char-details", action="store_true", help="跳过逐字置信度与 Top-3 备选（批量跑更快）")
+    parser.add_argument("--layout", action="store_true", help="附加只读行坐标检测（YOLO11s，不影响整页 OCR 文本与精度；建议配合 --format json）")
+    parser.add_argument("--layout-model", default=None, help="自定义行检测权重路径（.pt）")
     parser.add_argument("--out", "-o", default=None, help="输出文件路径（省略则打印到终端）")
     args = parser.parse_args(argv)
 
@@ -132,6 +134,13 @@ def main(argv: List[str] | None = None) -> int:
     engine.ensure_loaded()
     print(f"[GlossTrace] 模型就绪（{engine.load_sec}s，加载显存 {engine.load_vram_gb} GB）", file=sys.stderr, flush=True)
 
+    layout_det = None
+    if args.layout:
+        from glosstrace_ocr.layout import GlossTraceLayoutDetector
+        layout_det = GlossTraceLayoutDetector(args.layout_model, device=engine.device_str)
+        layout_det.ensure_loaded()
+        print(f"[GlossTrace] 已启用只读行坐标定位：{layout_det.weights_path.name}（设备：{engine.device_str}，零精度损失）", file=sys.stderr, flush=True)
+
     results = []
     for idx, (label, item) in enumerate(tasks, 1):
         res = engine.recognize(
@@ -139,6 +148,8 @@ def main(argv: List[str] | None = None) -> int:
             simplified=args.simplified,
             return_char_details=not args.no_char_details,
         )
+        if layout_det is not None:
+            res["layout"] = layout_det.detect(item)
         res["source"] = label
         results.append(res)
         st = res["stats"]

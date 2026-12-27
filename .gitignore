@@ -6,6 +6,8 @@ models/
 *.safetensors
 *.bin
 *.pt
+*.onnx
+weights/
 *.ttf
 *.pdf
 .DS_Store
