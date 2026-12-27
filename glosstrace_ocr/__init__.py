@@ -19,3 +19,8 @@ def __getattr__(name: str):
 
     from . import engine
     return getattr(engine, name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
+
