@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "glosstrace-ocr"
-version = "1.0.0"
+version = "1.1.0"
 description = "Consumer-GPU & Cross-Platform 0.96B Ancient Chinese Vertical OCR"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -24,4 +24,7 @@ full = [
 ]
 
 [project.scripts]
-glosstrace-ocr = "cli:main"
+glosstrace-ocr = "glosstrace_ocr.cli:main"
+
+[tool.setuptools]
+packages = ["glosstrace_ocr"]
