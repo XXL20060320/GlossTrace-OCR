@@ -5,8 +5,9 @@ Examples:
   python cli.py --doctor
   python cli.py page.jpg
   python cli.py ./book_scans/ --out book.txt
+  python cli.py ./book_scans/ --format jsonl --out book.jsonl --resume
   python cli.py ancient_book.pdf --pages 1-10 --out book.txt
-  python cli.py page.jpg --device mps --simplified --format json
+  python cli.py page.jpg --device mps --simplified --format json --layout
 """
 from __future__ import annotations
 
@@ -14,9 +15,22 @@ import argparse
 import json
 import pathlib
 import sys
+from contextlib import nullcontext
 from typing import List, Tuple
 
+from glosstrace_ocr.jsonl_io import (
+    JsonlPageWriter,
+    build_page_record,
+    file_sha256,
+    normalize_layout_model_fingerprint,
+    normalize_model_fingerprint,
+    page_status,
+    pil_image_sha256,
+    prepare_resume_jsonl,
+)
+
 GlossTraceOCR = None
+GlossTraceLayoutDetector = None
 run_environment_doctor = None
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -27,6 +41,13 @@ def _resolve_engine_cls():
         return GlossTraceOCR
     from glosstrace_ocr.engine import GlossTraceOCR as engine_cls
     return engine_cls
+
+
+def _resolve_layout_detector_cls():
+    if GlossTraceLayoutDetector is not None:
+        return GlossTraceLayoutDetector
+    from glosstrace_ocr.layout import GlossTraceLayoutDetector as layout_cls
+    return layout_cls
 
 
 def _resolve_doctor_fn():
@@ -107,12 +128,17 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"], help="推理设备（默认自动适配）")
     parser.add_argument("--pages", default="all", help="PDF 页码范围（1-based，例如 1-10 或 1,3,5）")
     parser.add_argument("--simplified", action="store_true", help="输出 OpenCC 简体阅览文本")
-    parser.add_argument("--format", dest="fmt", default="txt", choices=["txt", "json"], help="输出格式（txt 或 json）")
+    parser.add_argument("--format", dest="fmt", default="txt", choices=["txt", "json", "jsonl"], help="输出格式（txt、json 或 jsonl）")
+    parser.add_argument("--resume", action="store_true", help="跳过 JSONL 中已完成的页面（需配合 --format jsonl 与 --out）")
     parser.add_argument("--no-char-details", action="store_true", help="跳过逐字置信度与 Top-3 备选（批量跑更快）")
-    parser.add_argument("--layout", action="store_true", help="附加只读行坐标检测（YOLO11s，不影响整页 OCR 文本与精度；建议配合 --format json）")
+    parser.add_argument("--layout", action="store_true", help="附加只读行坐标检测（YOLO11s，不影响整页 OCR 文本与精度；建议配合 --format json 或 jsonl）")
     parser.add_argument("--layout-model", default=None, help="自定义行检测权重路径（.pt）")
     parser.add_argument("--out", "-o", default=None, help="输出文件路径（省略则打印到终端）")
     args = parser.parse_args(argv)
+
+    if args.resume and (args.fmt != "jsonl" or not args.out):
+        print("[错误] --resume 需要同时指定 --format jsonl 和 --out", file=sys.stderr)
+        return 2
 
     if args.doctor:
         doctor = _resolve_doctor_fn()
@@ -147,39 +173,127 @@ def main(argv: List[str] | None = None) -> int:
 
     engine_cls = _resolve_engine_cls()
     engine = engine_cls(model_path_or_id=args.model, device=args.device, hub=args.hub)
-    print(f"[GlossTrace] 设备：{engine.device_label}，正在加载模型...", file=sys.stderr, flush=True)
-    engine.ensure_loaded()
-    print(f"[GlossTrace] 模型就绪（{engine.load_sec}s，加载显存 {engine.load_vram_gb} GB）", file=sys.stderr, flush=True)
-
-    layout_det = None
+    engine_model = getattr(engine, "resolved_source", None) or getattr(engine, "model_spec", None)
+    model = normalize_model_fingerprint(
+        engine_model if engine_model is not None else args.model,
+        hub=args.hub,
+        resolved_source=getattr(engine, "resolved_source", None),
+    )
+    params = {
+        "simplified": args.simplified,
+        "return_char_details": not args.no_char_details,
+        "layout": args.layout,
+    }
     if args.layout:
-        from glosstrace_ocr.layout import GlossTraceLayoutDetector
-        layout_det = GlossTraceLayoutDetector(args.layout_model, device=engine.device_str)
-        layout_det.ensure_loaded()
-        print(f"[GlossTrace] 已启用只读行坐标定位：{layout_det.weights_path.name}（设备：{engine.device_str}，零精度损失）", file=sys.stderr, flush=True)
+        params["layout_model"] = normalize_layout_model_fingerprint(args.layout_model)
+    backend = "transformers"
+    if args.resume:
+        try:
+            completed = prepare_resume_jsonl(args.out, backend, model, params)
+        except ValueError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
+    else:
+        completed = set()
 
+    streaming = args.fmt == "jsonl"
     results = []
-    for idx, (label, item) in enumerate(tasks, 1):
-        res = engine.recognize(
-            item,
-            simplified=args.simplified,
-            return_char_details=not args.no_char_details,
-        )
-        if layout_det is not None:
-            res["layout"] = layout_det.detect(item)
-        res["source"] = label
-        results.append(res)
-        st = res["stats"]
-        print(
-            f"[{idx}/{len(tasks)}] {label} -> {st['char_count']} 字 ({st['elapsed_sec']}s, VRAM {st['peak_vram_gb']} GB)",
-            file=sys.stderr,
-            flush=True,
-        )
+    loaded = False
+    layout_det = None
+    errors = skipped = 0
+    with (
+        JsonlPageWriter(args.out or sys.stdout, append=args.resume)
+        if streaming
+        else nullcontext()
+    ) as writer:
+        for idx, (label, item) in enumerate(tasks, 1):
+            prefix = f"[{idx}/{len(tasks)}] {label}"
+            digest = error = None
+            if streaming:
+                try:
+                    if isinstance(item, pathlib.Path):
+                        digest = file_sha256(item)
+                    else:
+                        digest = pil_image_sha256(item)
+                except Exception as exc:  # noqa: BLE001 - isolate page failures
+                    error = f"{type(exc).__name__}: {exc}"
+                if (label, digest) in completed:
+                    skipped += 1
+                    continue
+
+            if not error and not loaded:
+                print(f"[GlossTrace] 设备：{engine.device_label}，正在加载模型...", file=sys.stderr, flush=True)
+                engine.ensure_loaded()
+                print(f"[GlossTrace] 模型就绪（{engine.load_sec}s，加载显存 {engine.load_vram_gb} GB）", file=sys.stderr, flush=True)
+                if args.layout:
+                    layout_cls = _resolve_layout_detector_cls()
+                    device_str = getattr(engine, "device_str", args.device)
+                    layout_det = layout_cls(args.layout_model, device=device_str)
+                    layout_det.ensure_loaded()
+                    weights_name = getattr(getattr(layout_det, "weights_path", None), "name", str(args.layout_model or "default"))
+                    print(f"[GlossTrace] 已启用只读行坐标定位：{weights_name}（设备：{device_str}，零精度损失）", file=sys.stderr, flush=True)
+                loaded = True
+
+            if not error:
+                try:
+                    res = engine.recognize(
+                        item,
+                        simplified=args.simplified,
+                        return_char_details=not args.no_char_details,
+                    )
+                    if layout_det is not None:
+                        res["layout"] = layout_det.detect(item)
+                except Exception as exc:  # noqa: BLE001 - isolate page failures
+                    error = f"{type(exc).__name__}: {exc}"
+
+            if writer:
+                fields = {"source": label, "sha256": digest, "backend": backend, "model": model, "params": params}
+            if error:
+                errors += 1
+                print(f"{prefix} [ERROR] {error}", file=sys.stderr, flush=True)
+                if writer:
+                    writer.write_record(build_page_record(**fields, error=error))
+                continue
+
+            st = res["stats"]
+            if writer:
+                chars = res.get("chars")
+                if chars is not None:
+                    chars = [dict(c, char=c.get("char", c.get("ch", ""))) for c in chars]
+                writer.write_record(
+                    build_page_record(
+                        **fields,
+                        text=res["text"],
+                        diplomatic_text=res.get("diplomatic_text"),
+                        simplified_text=res.get("simplified_text"),
+                        native_lines=res.get("native_lines"),
+                        chars=chars,
+                        stats=st,
+                        layout=res.get("layout"),
+                    )
+                )
+            else:
+                res["source"] = label
+                results.append(res)
+            status = page_status(st, None)
+            marker = "" if status == "ok" else f" [{status.upper()}]"
+            print(
+                f"{prefix} -> {st.get('char_count', len(res['text']))} 字 "
+                f"({st.get('elapsed_sec', '-')}s, VRAM {st.get('peak_vram_gb', '-')} GB){marker}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if streaming:
+        print(f"[GlossTrace] 共 {len(tasks)} 页，跳过 {skipped} 页，失败 {errors} 页", file=sys.stderr)
+        return int(errors > 0)
+    if not results:
+        return 1
 
     if args.fmt == "json":
-        output_str = json.dumps(results[0] if len(results) == 1 else results, ensure_ascii=False, indent=2)
+        output_str = json.dumps(results[0] if len(tasks) == 1 else results, ensure_ascii=False, indent=2)
     else:
-        if len(results) == 1:
+        if len(tasks) == 1:
             output_str = results[0]["text"]
         else:
             output_str = "\n\n".join(f"=== {r['source']} ===\n{r['text']}" for r in results)
@@ -191,7 +305,7 @@ def main(argv: List[str] | None = None) -> int:
         print(f"[GlossTrace] 已写入：{out_p}", file=sys.stderr)
     else:
         print(output_str)
-    return 0
+    return int(errors > 0)
 
 
 if __name__ == "__main__":
