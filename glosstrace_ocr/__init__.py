@@ -1,13 +1,14 @@
 """GlossTrace-OCR: Consumer-GPU & Cross-Platform Ancient Chinese Vertical OCR."""
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 __all__ = [
     "GlossTraceOCR",
-    "GlossTracePipeline",
     "detect_best_device",
     "run_environment_doctor",
     "normalize_ancient_image",
     "clean_display_text",
+    "parse_loc_lines",
+    "resolve_grounding_lora",
 ]
 
 
@@ -17,9 +18,9 @@ def __getattr__(name: str):
     if name in ("normalize_ancient_image", "clean_display_text"):
         from . import image_io
         return getattr(image_io, name)
-    if name == "GlossTracePipeline":
-        from . import pipeline
-        return getattr(pipeline, name)
+    if name in ("parse_loc_lines", "resolve_grounding_lora"):
+        from . import grounding
+        return getattr(grounding, name)
 
     from . import engine
     return getattr(engine, name)

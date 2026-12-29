@@ -1,5 +1,0 @@
-# Optional dependency for read-only YOLO11s classical textline localization (`--layout`).
-# Core `cli.py` (whole-page OCR) does NOT require this package.
-ultralytics>=8.3
-# For zero-PyTorch ONNX Runtime inference (`examples/onnx_layout_demo.py`), install instead:
-# onnxruntime>=1.18

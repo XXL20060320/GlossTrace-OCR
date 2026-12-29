@@ -60,16 +60,20 @@ def normalize_model_fingerprint(
     return f"default:{hub}"
 
 
-def normalize_layout_model_fingerprint(
-    layout_model: str | os.PathLike[str] | None,
+def normalize_grounding_lora_fingerprint(
+    grounding_lora: str | os.PathLike[str] | None,
 ) -> str:
-    if layout_model is not None and str(layout_model).strip():
-        text = str(layout_model).strip()
+    if grounding_lora is not None and str(grounding_lora).strip():
+        text = str(grounding_lora).strip()
         path = Path(text).expanduser()
         if path.exists():
             return str(path.resolve())
         return text
     return "default"
+
+
+# Backward-compatible alias
+normalize_layout_model_fingerprint = normalize_grounding_lora_fingerprint
 
 
 def page_status(stats: dict, error: str | None) -> str:
@@ -93,6 +97,7 @@ def build_page_record(
     native_lines: list[str] | None = None,
     stats: dict | None = None,
     chars: list[dict] | None = None,
+    lines: list[dict] | None = None,
     layout: dict | None = None,
     error: str | None = None,
     extra: dict | None = None,
@@ -122,6 +127,8 @@ def build_page_record(
         record["chars_aligned"] = (
             "".join(c.get("char", c.get("ch", "")) for c in chars) == align_target
         )
+    if lines is not None:
+        record["lines"] = lines
     if layout is not None:
         record["layout"] = layout
     return record

@@ -24,7 +24,7 @@ from glosstrace_ocr import cli
 from glosstrace_ocr.image_io import normalize_ancient_image
 from glosstrace_ocr.jsonl_io import (
     build_page_record,
-    normalize_layout_model_fingerprint,
+    normalize_grounding_lora_fingerprint,
     normalize_model_fingerprint,
     pil_image_sha256,
     prepare_resume_jsonl,
@@ -41,11 +41,20 @@ class Reader:
         self.resolved_source = None
         self.hub = hub
         self.calls = []
+        self.grounding_calls = []
         self.loaded = False
+        self.grounding_loaded = False
+        self.grounding_lora_used = None
         self.degraded = False
+        self.bbox_fail_names: set[str] = set()
 
     def ensure_loaded(self) -> None:
         self.loaded = True
+
+    def ensure_grounding_loaded(self, grounding_lora: str | None = None) -> Path:
+        self.grounding_loaded = True
+        self.grounding_lora_used = grounding_lora
+        return Path(grounding_lora) if grounding_lora else Path("lora_v2_1mp_full")
 
     def recognize(
         self, path: Path, simplified: bool, return_char_details: bool
@@ -70,6 +79,41 @@ class Reader:
             ]
         return result
 
+    def recognize_with_bbox(
+        self, path: Path, grounding_lora: str | None = None, simplified: bool = False
+    ) -> dict:
+        self.grounding_calls.append(path.name)
+        if path.name in self.bbox_fail_names:
+            raise RuntimeError(f"bbox failed on {path.name}")
+        value = normalize_ancient_image(path).getpixel((0, 0))[0]
+        diplomatic = f"頁{value}"
+        text = diplomatic.replace("頁", "页") if simplified else diplomatic
+        lora_name = Path(grounding_lora).name if grounding_lora else "lora_v2_1mp_full"
+        result = {
+            "text": text,
+            "diplomatic_text": diplomatic,
+            "native_lines": [text],
+            "lines": [
+                {
+                    "index": 0,
+                    "bbox": [0, 0, 4, 6],
+                    "bbox_norm": [0.0, 0.0, 1.0, 1.0],
+                    "loc": [0, 0, 1000, 1000],
+                    "text": text,
+                }
+            ],
+            "stats": {
+                "char_count": len(diplomatic),
+                "line_count": 1,
+                "eos": True,
+                "rescued_non_eos": False,
+                "grounding_lora": lora_name,
+            },
+        }
+        if simplified:
+            result["simplified_text"] = text
+        return result
+
 
 class TestBatch(TestCase):
     def setUp(self) -> None:
@@ -81,15 +125,14 @@ class TestBatch(TestCase):
         for path in self.paths:
             self.save(path)
         self.addCleanup(setattr, cli, "GlossTraceOCR", cli.GlossTraceOCR)
-        self.addCleanup(
-            setattr, cli, "GlossTraceLayoutDetector", cli.GlossTraceLayoutDetector
-        )
         cli.GlossTraceOCR = self.new_reader
         self.degraded = False
+        self.bbox_fail_names: set[str] = set()
 
     def new_reader(self, **kwargs: str) -> Reader:
         self.reader = Reader(**kwargs)
         self.reader.degraded = self.degraded
+        self.reader.bbox_fail_names = set(self.bbox_fail_names)
         return self.reader
 
     def save(self, path: Path) -> None:
@@ -233,7 +276,7 @@ class TestBatch(TestCase):
             "sha256": hashlib.sha256(first.read_bytes()).hexdigest(),
             "backend": "transformers",
             "model": normalize_model_fingerprint(None, hub="auto"),
-            "params": {"simplified": False, "return_char_details": True, "layout": False},
+            "params": {"simplified": False, "return_char_details": True, "bbox": False},
             "text": "頁1",
             "native_lines": [],
             "status": "ok",
@@ -509,119 +552,89 @@ class TestBatch(TestCase):
         )
         self.assertEqual(self.out.read_text(encoding="utf-8"), "=== 3.png ===\n頁3")
 
-    def test_layout_passthrough_resume_cache_key_and_fault_isolation(self) -> None:
-        created: list[dict] = []
-        fail_names: set[str] = set()
-
-        class FakeLayoutDetector:
-            def __init__(self, weights_path: str | None = None, device: str | None = None):
-                self.weights_path = Path(weights_path) if weights_path else Path("layout_yolo11s_v9_main.pt")
-                self.device = device
-                self.loaded = False
-                self.calls: list[str] = []
-                created.append({"weights": weights_path, "device": device, "instance": self})
-
-            def ensure_loaded(self) -> None:
-                self.loaded = True
-
-            def detect(self, path: Path) -> dict:
-                self.calls.append(path.name)
-                if path.name in fail_names:
-                    raise RuntimeError(f"layout failed on {path.name}")
-                return {
-                    "ok": True,
-                    "detector": f"fake:{self.weights_path.name}",
-                    "image_size": [4, 6],
-                    "line_count": 1,
-                    "lines": [{"index": 0, "bbox": [0, 0, 4, 6], "bbox_norm": [0.0, 0.0, 1.0, 1.0], "conf": 0.99}],
-                    "elapsed_ms": 1.2,
-                }
-
-        cli.GlossTraceLayoutDetector = FakeLayoutDetector
-
-        # 1. Baseline run without --layout omits layout field and never instantiates detector
+    def test_bbox_grounding_passthrough_resume_cache_key_and_fault_isolation(self) -> None:
+        # 1. Baseline run without --bbox omits lines field and never loads grounding LoRA
         self.assertEqual(self.batch(), 0)
         rows = self.read()
         self.assertEqual(len(rows), 3)
-        self.assertTrue(all("layout" not in r for r in rows))
-        self.assertTrue(all(r["params"]["layout"] is False for r in rows))
-        self.assertEqual(created, [])
+        self.assertTrue(all("lines" not in r for r in rows))
+        self.assertTrue(all(r["params"]["bbox"] is False for r in rows))
+        self.assertFalse(self.reader.grounding_loaded)
 
-        # 2. --resume with --layout detects param change (layout False -> True), reruns and passes layout verbatim
-        self.assertEqual(self.batch("--resume", "--layout"), 0)
-        self.assertEqual(len(self.reader.calls), 3)
-        self.assertEqual(len(created), 1)
-        self.assertTrue(created[-1]["instance"].loaded)
-        rows = self.read()
-        layout_rows = [r for r in rows if r["params"].get("layout") is True]
-        self.assertEqual(len(layout_rows), 3)
-        for row in layout_rows:
-            self.assertEqual(row["params"]["layout_model"], "default")
-            self.assertEqual(row["layout"]["detector"], "fake:layout_yolo11s_v9_main.pt")
-            self.assertEqual(row["layout"]["line_count"], 1)
-            self.assertEqual(row["layout"]["image_size"], [4, 6])
-
-        # 3. Repeating --resume --layout skips all pages without loading OCR engine or layout detector
-        created.clear()
-        self.assertEqual(self.batch("--resume", "--layout"), 0)
-        self.assertFalse(self.reader.loaded)
+        # 2. --resume with --bbox detects param change (bbox False -> True), reruns and emits 1:1 lines
+        self.assertEqual(self.batch("--resume", "--bbox"), 0)
+        self.assertTrue(self.reader.grounding_loaded)
+        self.assertEqual(len(self.reader.grounding_calls), 3)
         self.assertEqual(self.reader.calls, [])
-        self.assertEqual(created, [])
+        rows = self.read()
+        bbox_rows = [r for r in rows if r["params"].get("bbox") is True]
+        self.assertEqual(len(bbox_rows), 3)
+        for row in bbox_rows:
+            self.assertEqual(row["params"]["grounding_lora"], "default")
+            self.assertEqual(len(row["lines"]), 1)
+            self.assertEqual(row["lines"][0]["text"], row["text"])
+            self.assertEqual(row["lines"][0]["bbox"], [0, 0, 4, 6])
 
-        # 4. Switching --layout-model invalidates cache key; relative vs absolute path normalizes identically
-        weights_file = self.root / "custom_layout.pt"
-        weights_file.write_bytes(b"pt")
+        # 3. Repeating --resume --bbox skips all pages without loading model or LoRA
+        self.assertEqual(self.batch("--resume", "--bbox"), 0)
+        self.assertFalse(self.reader.loaded)
+        self.assertFalse(self.reader.grounding_loaded)
+        self.assertEqual(self.reader.grounding_calls, [])
+
+        # 4. Switching --grounding-lora invalidates cache key; relative vs absolute path normalizes identically
+        lora_dir = self.root / "custom_lora_v2"
+        lora_dir.mkdir()
+        (lora_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
         orig_cwd = Path.cwd()
         try:
             os.chdir(self.root.parent)
-            rel_w = os.path.relpath(weights_file, Path.cwd())
-            abs_w = str(weights_file.resolve())
+            rel_l = os.path.relpath(lora_dir, Path.cwd())
+            abs_l = str(lora_dir.resolve())
             self.assertEqual(
-                normalize_layout_model_fingerprint(rel_w),
-                normalize_layout_model_fingerprint(abs_w),
+                normalize_grounding_lora_fingerprint(rel_l),
+                normalize_grounding_lora_fingerprint(abs_l),
             )
-            self.assertEqual(self.batch("--resume", "--layout", "--layout-model", rel_w), 0)
+            self.assertEqual(self.batch("--resume", "--bbox", "--grounding-lora", rel_l), 0)
         finally:
             os.chdir(orig_cwd)
-        self.assertEqual(len(self.reader.calls), 3)
-        self.assertEqual(len(created), 1)
-        created.clear()
-        self.assertEqual(self.batch("--resume", "--layout", "--layout-model", abs_w), 0)
+        self.assertEqual(len(self.reader.grounding_calls), 3)
+        self.assertEqual(self.batch("--resume", "--bbox", "--grounding-lora", abs_l), 0)
         self.assertFalse(self.reader.loaded)
-        self.assertEqual(self.reader.calls, [])
-        self.assertEqual(created, [])
+        self.assertFalse(self.reader.grounding_loaded)
+        self.assertEqual(self.reader.grounding_calls, [])
 
-        # 5. Per-page layout failure is isolated and retried cleanly on --resume --layout
-        iso_out = self.root / "out" / "iso_layout.jsonl"
-        fail_names.add("2.jpg")
+        # 5. Per-page bbox failure is isolated and retried cleanly on --resume --bbox
+        iso_out = self.root / "out" / "iso_bbox.jsonl"
+        self.bbox_fail_names.add("2.jpg")
         self.assertEqual(
-            cli.main([str(self.root), "--format", "jsonl", "--out", str(iso_out), "--layout"]),
+            cli.main([str(self.root), "--format", "jsonl", "--out", str(iso_out), "--bbox"]),
             1,
         )
         iso_rows = [json.loads(line) for line in iso_out.read_bytes().splitlines()]
         self.assertEqual([r["status"] for r in iso_rows], ["ok", "error", "ok"])
-        self.assertIn("layout failed on 2.jpg", iso_rows[1]["error"])
-        self.assertNotIn("layout", iso_rows[1])
-        self.assertEqual(iso_rows[0]["layout"]["line_count"], 1)
-        fail_names.clear()
+        self.assertIn("bbox failed on 2.jpg", iso_rows[1]["error"])
+        self.assertNotIn("lines", iso_rows[1])
+        self.assertEqual(len(iso_rows[0]["lines"]), 1)
+        self.bbox_fail_names.clear()
         self.assertEqual(
-            cli.main([str(self.root), "--format", "jsonl", "--out", str(iso_out), "--layout", "--resume"]),
+            cli.main([str(self.root), "--format", "jsonl", "--out", str(iso_out), "--bbox", "--resume"]),
             0,
         )
-        self.assertEqual(self.reader.calls, ["2.jpg"])
+        self.assertEqual(self.reader.grounding_calls, ["2.jpg"])
         final_rows = [json.loads(line) for line in iso_out.read_bytes().splitlines()]
         self.assertEqual(sorted(r["source"] for r in final_rows), ["1.png", "2.jpg", "3.png"])
-        self.assertTrue(all(r["status"] == "ok" and r["layout"]["line_count"] == 1 for r in final_rows))
+        self.assertTrue(all(r["status"] == "ok" and len(r["lines"]) == 1 for r in final_rows))
 
-        # 6. Legacy --format json --layout continues attaching layout dict verbatim
+        # 6. Legacy --format json --bbox attaches lines list verbatim
         json_out = self.root / "out" / "single.json"
         self.assertEqual(
-            cli.main([str(self.paths[0]), "--format", "json", "--layout", "--out", str(json_out)]),
+            cli.main([str(self.paths[0]), "--format", "json", "--bbox", "--out", str(json_out)]),
             0,
         )
         parsed = json.loads(json_out.read_text(encoding="utf-8"))
         self.assertEqual(parsed["source"], "1.png")
-        self.assertEqual(parsed["layout"]["detector"], "fake:layout_yolo11s_v9_main.pt")
+        self.assertEqual(len(parsed["lines"]), 1)
+        self.assertEqual(parsed["stats"]["grounding_lora"], "lora_v2_1mp_full")
 
 
 if __name__ == "__main__":

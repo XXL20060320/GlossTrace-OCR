@@ -7,7 +7,7 @@ Examples:
   python cli.py ./book_scans/ --out book.txt
   python cli.py ./book_scans/ --format jsonl --out book.jsonl --resume
   python cli.py ancient_book.pdf --pages 1-10 --out book.txt
-  python cli.py page.jpg --device mps --simplified --format json --layout
+  python cli.py page.jpg --device mps --simplified --format json --bbox
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from glosstrace_ocr.jsonl_io import (
     JsonlPageWriter,
     build_page_record,
     file_sha256,
-    normalize_layout_model_fingerprint,
+    normalize_grounding_lora_fingerprint,
     normalize_model_fingerprint,
     page_status,
     pil_image_sha256,
@@ -30,7 +30,6 @@ from glosstrace_ocr.jsonl_io import (
 )
 
 GlossTraceOCR = None
-GlossTraceLayoutDetector = None
 run_environment_doctor = None
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -41,13 +40,6 @@ def _resolve_engine_cls():
         return GlossTraceOCR
     from glosstrace_ocr.engine import GlossTraceOCR as engine_cls
     return engine_cls
-
-
-def _resolve_layout_detector_cls():
-    if GlossTraceLayoutDetector is not None:
-        return GlossTraceLayoutDetector
-    from glosstrace_ocr.layout import GlossTraceLayoutDetector as layout_cls
-    return layout_cls
 
 
 def _resolve_doctor_fn():
@@ -131,8 +123,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--format", dest="fmt", default="txt", choices=["txt", "json", "jsonl"], help="输出格式（txt、json 或 jsonl）")
     parser.add_argument("--resume", action="store_true", help="跳过 JSONL 中已完成的页面（需配合 --format jsonl 与 --out）")
     parser.add_argument("--no-char-details", action="store_true", help="跳过逐字置信度与 Top-3 备选（批量跑更快）")
-    parser.add_argument("--layout", action="store_true", help="附加只读行坐标检测（YOLO11s，不影响整页 OCR 文本与精度；建议配合 --format json 或 jsonl）")
-    parser.add_argument("--layout-model", default=None, help="自定义行检测权重路径（.pt）")
+    parser.add_argument("--bbox", action="store_true", help="启用 v2.0 原生行坐标 1:1 绑定输出（可选 Grounding LoRA，建议配合 --format json 或 jsonl；不开启时与 V4.1 纯文本 0 漂移）")
+    parser.add_argument("--grounding-lora", default=None, help="自定义 v2.0 Grounding LoRA 权重目录路径（省略时自动查找本地或缓存）")
     parser.add_argument("--out", "-o", default=None, help="输出文件路径（省略则打印到终端）")
     args = parser.parse_args(argv)
 
@@ -182,10 +174,10 @@ def main(argv: List[str] | None = None) -> int:
     params = {
         "simplified": args.simplified,
         "return_char_details": not args.no_char_details,
-        "layout": args.layout,
+        "bbox": args.bbox,
     }
-    if args.layout:
-        params["layout_model"] = normalize_layout_model_fingerprint(args.layout_model)
+    if args.bbox:
+        params["grounding_lora"] = normalize_grounding_lora_fingerprint(args.grounding_lora)
     backend = "transformers"
     if args.resume:
         try:
@@ -199,7 +191,6 @@ def main(argv: List[str] | None = None) -> int:
     streaming = args.fmt == "jsonl"
     results = []
     loaded = False
-    layout_det = None
     errors = skipped = 0
     with (
         JsonlPageWriter(args.out or sys.stdout, append=args.resume)
@@ -225,24 +216,26 @@ def main(argv: List[str] | None = None) -> int:
                 print(f"[GlossTrace] 设备：{engine.device_label}，正在加载模型...", file=sys.stderr, flush=True)
                 engine.ensure_loaded()
                 print(f"[GlossTrace] 模型就绪（{engine.load_sec}s，加载显存 {engine.load_vram_gb} GB）", file=sys.stderr, flush=True)
-                if args.layout:
-                    layout_cls = _resolve_layout_detector_cls()
-                    device_str = getattr(engine, "device_str", args.device)
-                    layout_det = layout_cls(args.layout_model, device=device_str)
-                    layout_det.ensure_loaded()
-                    weights_name = getattr(getattr(layout_det, "weights_path", None), "name", str(args.layout_model or "default"))
-                    print(f"[GlossTrace] 已启用只读行坐标定位：{weights_name}（设备：{device_str}，零精度损失）", file=sys.stderr, flush=True)
+                if args.bbox:
+                    lora_dir = engine.ensure_grounding_loaded(args.grounding_lora)
+                    lora_name = getattr(lora_dir, "name", str(lora_dir or "default"))
+                    print(f"[GlossTrace] 已挂载 v2.0 原生行坐标 LoRA：{lora_name}（单次前向 1:1 绑定）", file=sys.stderr, flush=True)
                 loaded = True
 
             if not error:
                 try:
-                    res = engine.recognize(
-                        item,
-                        simplified=args.simplified,
-                        return_char_details=not args.no_char_details,
-                    )
-                    if layout_det is not None:
-                        res["layout"] = layout_det.detect(item)
+                    if args.bbox:
+                        res = engine.recognize_with_bbox(
+                            item,
+                            grounding_lora=args.grounding_lora,
+                            simplified=args.simplified,
+                        )
+                    else:
+                        res = engine.recognize(
+                            item,
+                            simplified=args.simplified,
+                            return_char_details=not args.no_char_details,
+                        )
                 except Exception as exc:  # noqa: BLE001 - isolate page failures
                     error = f"{type(exc).__name__}: {exc}"
 
@@ -269,7 +262,7 @@ def main(argv: List[str] | None = None) -> int:
                         native_lines=res.get("native_lines"),
                         chars=chars,
                         stats=st,
-                        layout=res.get("layout"),
+                        lines=res.get("lines"),
                     )
                 )
             else:

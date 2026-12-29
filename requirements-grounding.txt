@@ -1,0 +1,5 @@
+# Optional dependency for GlossTrace v2.0 native 1:1 `<|LOC_k|>` coordinate mode (`--bbox`).
+# Core pure-text `cli.py` does NOT require this package.
+peft>=0.12.0
+# Optional dependency for writing searchable dual-layer PDFs (`examples/export_searchable_pdf.py`):
+# pymupdf>=1.24.0

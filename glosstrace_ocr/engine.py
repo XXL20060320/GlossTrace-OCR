@@ -376,6 +376,8 @@ class GlossTraceOCR:
         self.resolved_source: Optional[str] = None
         self.load_sec: Optional[float] = None
         self.load_vram_gb: float = 0.0
+        self._grounding_lora_dir: Optional[pathlib.Path] = None
+        self._peft_loaded: bool = False
 
     def ensure_loaded(self) -> None:
         if self.model is not None:
@@ -565,48 +567,56 @@ class GlossTraceOCR:
         conf_floor: float = 0.72,
     ) -> Dict[str, Any]:
         """Recognize an ancient Chinese vertical book page from file path, bytes, or PIL.Image."""
+        from contextlib import nullcontext
+
         self.ensure_loaded()
         im = normalize_ancient_image(image)
         with self._lock:
-            t0 = time.time()
-            if self.device_str == "cuda":
-                torch.cuda.reset_peak_memory_stats()
+            adapter_ctx = (
+                self.model.disable_adapter()
+                if self._peft_loaded and hasattr(self.model, "disable_adapter")
+                else nullcontext()
+            )
+            with adapter_ctx:
+                t0 = time.time()
+                if self.device_str == "cuda":
+                    torch.cuda.reset_peak_memory_stats()
 
-            oom_retried = False
-            try:
-                res = self._infer_one(im, max_new_tokens=2048, return_char_details=return_char_details)
-            except torch.cuda.OutOfMemoryError:
-                oom_retried = True
-                gc.collect()
-                torch.cuda.empty_cache()
-                res = self._infer_one(
-                    im,
-                    max_new_tokens=1536,
-                    max_edge=int(self.max_edge * 0.70),
-                    return_char_details=return_char_details,
-                )
+                oom_retried = False
+                try:
+                    res = self._infer_one(im, max_new_tokens=2048, return_char_details=return_char_details)
+                except torch.cuda.OutOfMemoryError:
+                    oom_retried = True
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    res = self._infer_one(
+                        im,
+                        max_new_tokens=1536,
+                        max_edge=int(self.max_edge * 0.70),
+                        return_char_details=return_char_details,
+                    )
 
-            rescued = False
-            if not res["eos"]:
-                strips = _split_3_strips_vertical(im)
-                merged_chars: List[Dict[str, Any]] = []
-                merged_parts: List[str] = []
-                all_eos = True
-                for s_im in strips:
-                    sr = self._infer_one(s_im, max_new_tokens=1024, return_char_details=return_char_details)
-                    merged_chars.extend(sr["chars"])
-                    merged_parts.append(sr["text"])
-                    all_eos = all_eos and sr["eos"]
-                res = {
-                    "text": "".join(merged_parts),
-                    "chars": merged_chars,
-                    "eos": all_eos,
-                    "native_lines": [],
-                }
-                rescued = True
+                rescued = False
+                if not res["eos"]:
+                    strips = _split_3_strips_vertical(im)
+                    merged_chars: List[Dict[str, Any]] = []
+                    merged_parts: List[str] = []
+                    all_eos = True
+                    for s_im in strips:
+                        sr = self._infer_one(s_im, max_new_tokens=1024, return_char_details=return_char_details)
+                        merged_chars.extend(sr["chars"])
+                        merged_parts.append(sr["text"])
+                        all_eos = all_eos and sr["eos"]
+                    res = {
+                        "text": "".join(merged_parts),
+                        "chars": merged_chars,
+                        "eos": all_eos,
+                        "native_lines": [],
+                    }
+                    rescued = True
 
-            elapsed = round(time.time() - t0, 2)
-            peak_vram = _get_peak_vram_gb(self.device_str)
+                elapsed = round(time.time() - t0, 2)
+                peak_vram = _get_peak_vram_gb(self.device_str)
 
         chars = res["chars"]
         cjk_chars = [c for c in chars if _is_cjk_char(c["ch"])]
@@ -647,4 +657,115 @@ class GlossTraceOCR:
             out["simplified_text"] = out["text"]
         if return_char_details:
             out["chars"] = chars
+        return out
+
+    def ensure_grounding_loaded(self, grounding_lora: Optional[Union[str, pathlib.Path]] = None) -> pathlib.Path:
+        """Lazily attach the optional v2.0 native <|LOC_k|> Grounding LoRA adapter."""
+        self.ensure_loaded()
+        from .grounding import resolve_grounding_lora
+
+        lora_dir = resolve_grounding_lora(grounding_lora)
+        with self._lock:
+            if self._peft_loaded and self._grounding_lora_dir == lora_dir:
+                return lora_dir
+            try:
+                from peft import PeftModel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "启用 `--bbox` 原生行坐标模式需要安装可选依赖 peft：`pip install -r requirements-grounding.txt`"
+                ) from exc
+            base = self.model.unload() if self._peft_loaded and hasattr(self.model, "unload") else self.model
+            self.model = PeftModel.from_pretrained(base, str(lora_dir)).to(self.device_str).eval()
+            self._grounding_lora_dir = lora_dir
+            self._peft_loaded = True
+            return lora_dir
+
+    @torch.inference_mode()
+    def recognize_with_bbox(
+        self,
+        image: Union[str, pathlib.Path, bytes, Image.Image],
+        grounding_lora: Optional[Union[str, pathlib.Path]] = None,
+        simplified: bool = False,
+        max_new_tokens: int = 3072,
+    ) -> Dict[str, Any]:
+        """Single-pass v2.0 native 1:1 `<|LOC_k|>` line-box + text recognition (zero external YOLO)."""
+        from .grounding import parse_loc_lines
+
+        lora_dir = self.ensure_grounding_loaded(grounding_lora)
+        im = normalize_ancient_image(image)
+        W, H = im.size
+        with self._lock:
+            t0 = time.time()
+            if self.device_str == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+
+            kw = {"images_kwargs": {"size": {"shortest_edge": self.min_edge, "longest_edge": self.max_edge}}}
+            msgs = [{"role": "user", "content": [{"type": "image", "image": im}, {"type": "text", "text": "OCR_BBOX:"}]}]
+            device = next(self.model.parameters()).device
+            batch = self.proc.apply_chat_template(
+                msgs,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                processor_kwargs=kw,
+            ).to(device)
+            if "pixel_values" in batch and device.type in ("cuda", "mps"):
+                batch["pixel_values"] = batch["pixel_values"].to(self.dtype)
+            cut = batch["input_ids"].shape[-1]
+
+            if device.type == "cuda":
+                ctx = torch.autocast("cuda", dtype=self.dtype)
+            elif device.type == "mps":
+                ctx = torch.autocast("mps", dtype=self.dtype)
+            else:
+                ctx = torch.no_grad()
+
+            with ctx:
+                gen = self.model.generate(
+                    **batch,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    use_cache=True,
+                )
+
+            seq = gen[0, cut:].tolist()
+            eos_id = self.proc.tokenizer.eos_token_id
+            eos = bool(len(seq) > 0 and int(seq[-1]) == eos_id)
+            raw_txt = self.proc.tokenizer.decode(seq, skip_special_tokens=False)
+            eos_s = self.proc.tokenizer.eos_token or ""
+            if eos_s and raw_txt.endswith(eos_s):
+                raw_txt = raw_txt[:-len(eos_s)]
+
+            lines = parse_loc_lines(raw_txt, W, H)
+            if simplified:
+                for ln in lines:
+                    ln["diplomatic_text"] = ln["text"]
+                    ln["text"] = to_simplified(ln["text"])
+            diplomatic = "".join(ln.get("diplomatic_text", ln["text"]) for ln in lines)
+            text_out = to_simplified(diplomatic) if simplified else diplomatic
+
+            elapsed = round(time.time() - t0, 2)
+            peak_vram = _get_peak_vram_gb(self.device_str)
+
+        out: Dict[str, Any] = {
+            "text": text_out,
+            "diplomatic_text": diplomatic,
+            "native_lines": [ln["text"] for ln in lines],
+            "lines": lines,
+            "stats": {
+                "char_count": len(diplomatic),
+                "line_count": len(lines),
+                "eos": eos,
+                "rescued_non_eos": False,
+                "oom_retried": False,
+                "elapsed_sec": elapsed,
+                "peak_vram_gb": peak_vram,
+                "device": self.device_label,
+                "image_size": [W, H],
+                "grounding_lora": lora_dir.name,
+            },
+        }
+        if simplified:
+            out["simplified_text"] = text_out
         return out
