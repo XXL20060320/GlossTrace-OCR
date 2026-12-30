@@ -35,6 +35,16 @@ run_environment_doctor = None
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
 
+def _result_text(res: dict) -> str:
+    """Text for txt output, preserving native column/line structure."""
+    if res.get("text_with_lines"):
+        return res["text_with_lines"]
+    native_lines = res.get("native_lines") or []
+    if len(native_lines) > 1:
+        return "\n".join(native_lines)
+    return res["text"]
+
+
 def _resolve_engine_cls():
     if GlossTraceOCR is not None:
         return GlossTraceOCR
@@ -116,14 +126,14 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("input", nargs="?", help="单张书影路径、图片文件夹路径，或古籍 PDF 路径")
     parser.add_argument("--doctor", action="store_true", help="运行跨平台环境与硬件加速自检")
     parser.add_argument("--model", default=None, help="本地模型目录或 HuggingFace/ModelScope 仓库 ID")
-    parser.add_argument("--hub", default="auto", choices=["auto", "github", "modelscope", "huggingface"], help="模型自动下载源（auto：已装 modelscope 时优先魔搭国内满速，否则自动回退 GitHub Release v1.0.0）")
+    parser.add_argument("--hub", default="auto", choices=["auto", "github", "modelscope", "huggingface"], help="模型与 Grounding LoRA 自动下载源（auto：已装 modelscope 时优先魔搭国内满速，否则自动回退 GitHub Release）")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"], help="推理设备（默认自动适配）")
     parser.add_argument("--pages", default="all", help="PDF 页码范围（1-based，例如 1-10 或 1,3,5）")
     parser.add_argument("--simplified", action="store_true", help="输出 OpenCC 简体阅览文本")
     parser.add_argument("--format", dest="fmt", default="txt", choices=["txt", "json", "jsonl"], help="输出格式（txt、json 或 jsonl）")
     parser.add_argument("--resume", action="store_true", help="跳过 JSONL 中已完成的页面（需配合 --format jsonl 与 --out）")
-    parser.add_argument("--no-char-details", action="store_true", help="跳过逐字置信度与 Top-3 备选（批量跑更快）")
-    parser.add_argument("--bbox", action="store_true", help="启用 v2.0 原生行坐标 1:1 绑定输出（可选 Grounding LoRA，建议配合 --format json 或 jsonl；不开启时与 V4.1 纯文本 0 漂移）")
+    parser.add_argument("--no-char-details", action="store_true", help="跳过逐字置信度与 Top-3 备选（纯文本与 --bbox 模式均生效，批量跑更快）")
+    parser.add_argument("--bbox", action="store_true", help="启用 v2.0 原生行坐标 1:1 绑定输出（可选 Grounding LoRA，单次前向同时输出逐字置信度与疑难字标记，建议配合 --format json 或 jsonl；不开启时与 V4.1 纯文本 0 漂移）")
     parser.add_argument("--grounding-lora", default=None, help="自定义 v2.0 Grounding LoRA 权重目录路径（省略时自动查找本地或缓存）")
     parser.add_argument("--out", "-o", default=None, help="输出文件路径（省略则打印到终端）")
     args = parser.parse_args(argv)
@@ -229,6 +239,7 @@ def main(argv: List[str] | None = None) -> int:
                             item,
                             grounding_lora=args.grounding_lora,
                             simplified=args.simplified,
+                            return_char_details=not args.no_char_details,
                         )
                     else:
                         res = engine.recognize(
@@ -287,9 +298,11 @@ def main(argv: List[str] | None = None) -> int:
         output_str = json.dumps(results[0] if len(tasks) == 1 else results, ensure_ascii=False, indent=2)
     else:
         if len(tasks) == 1:
-            output_str = results[0]["text"]
+            output_str = _result_text(results[0])
         else:
-            output_str = "\n\n".join(f"=== {r['source']} ===\n{r['text']}" for r in results)
+            output_str = "\n\n".join(
+                f"=== {r['source']} ===\n{_result_text(r)}" for r in results
+            )
 
     if args.out:
         out_p = pathlib.Path(args.out)

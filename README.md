@@ -136,7 +136,10 @@ python examples/vllm_batch.py ./book_scans/ --model ./models/GlossTrace-V4.1-Cha
 # 1. 按需安装轻量 Grounding 依赖（不影响默认 requirements.txt）
 pip install -r requirements-grounding.txt
 
-# 2. 加上 --bbox 即可单次前向输出原生 1:1 绑定的行坐标与文字（首次自动从 Release v2.0.0 下载 LoRA）
+# 2. 加上 --bbox 即可单次前向输出原生 1:1 绑定的行坐标与文字，并同时输出逐字置信度与疑难字标记
+#    （chars 带 line_index，每行带 char_start/char_end；--no-char-details 可关）
+#    首次自动下载 LoRA：--hub auto 已装 modelscope 时优先走魔搭子目录 grounding_lora_v2/，
+#    否则走 GitHub Release v2.0.0（带进度输出与断点续传）
 python cli.py ./book_scans/ --bbox --format jsonl --out book_bbox.jsonl
 
 # 3. 一键导出无错位双层可检索 PDF（需额外安装 pymupdf）

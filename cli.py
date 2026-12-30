@@ -4,6 +4,7 @@ from glosstrace_ocr.cli import (
     _iter_pdf_pages,
     _NoPagesSelected,
     _parse_page_range,
+    _result_text,
     main,
 )
 

@@ -80,7 +80,11 @@ class Reader:
         return result
 
     def recognize_with_bbox(
-        self, path: Path, grounding_lora: str | None = None, simplified: bool = False
+        self,
+        path: Path,
+        grounding_lora: str | None = None,
+        simplified: bool = False,
+        return_char_details: bool = True,
     ) -> dict:
         self.grounding_calls.append(path.name)
         if path.name in self.bbox_fail_names:
@@ -112,6 +116,13 @@ class Reader:
         }
         if simplified:
             result["simplified_text"] = text
+        if return_char_details:
+            result["chars"] = [
+                {"ch": c, "conf": 0.99, "alts": [], "line_index": 0}
+                for c in diplomatic
+            ]
+            result["lines"][0]["char_start"] = 0
+            result["lines"][0]["char_end"] = len(diplomatic)
         return result
 
 
@@ -574,6 +585,10 @@ class TestBatch(TestCase):
             self.assertEqual(len(row["lines"]), 1)
             self.assertEqual(row["lines"][0]["text"], row["text"])
             self.assertEqual(row["lines"][0]["bbox"], [0, 0, 4, 6])
+            # --bbox now carries per-char details in the same pass
+            self.assertTrue(row["chars_aligned"])
+            self.assertEqual(row["lines"][0]["char_start"], 0)
+            self.assertEqual(row["lines"][0]["char_end"], len(row["chars"]))
 
         # 3. Repeating --resume --bbox skips all pages without loading model or LoRA
         self.assertEqual(self.batch("--resume", "--bbox"), 0)
