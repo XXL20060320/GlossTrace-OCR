@@ -28,3 +28,8 @@ glosstrace-ocr = "glosstrace_ocr.cli:main"
 
 [tool.setuptools]
 packages = ["glosstrace_ocr"]
+
+[tool.pytest.ini_options]
+markers = [
+  "real_model: needs local model weights (skipped automatically when absent; deselect with -m 'not real_model')",
+]
